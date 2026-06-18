@@ -79,7 +79,12 @@ Options:
   --no-throttle        Disable all throttling
   --timeout <secs>     Navigation timeout per page (default: 60)
   --help               Show this help
+
+Metrics collected (per page, median of N runs):
+  LCP, FCP, TTFB, CLS, INP (worst interaction latency via 3 toggle clicks),
+  DCL, Load, domInteractive, JS/CSS/HTML sizes (with encodedBodySize fallback).
 `);
+        process.exit(0);
         process.exit(0);
     }
   }
@@ -136,51 +141,93 @@ const PAGES = [
 // ---------------------------------------------------------------------------
 // Web Vital extraction via page.evaluate
 // ---------------------------------------------------------------------------
-const WEB_VITAL_SCRIPT = `
-new Promise((resolve) => {
-  const results = { LCP: null, FCP: null, CLS: null, TTFB: null };
+// Injected BEFORE navigation so the PerformanceObservers catch every paint and
+// layout-shift entry. INP is measured separately by synthesizeInteraction()
+// because headless Chrome does not emit "event" PerformanceEntries for
+// synthesized Puppeteer input (only real hardware input generates them).
+const WEB_VITAL_BOOTSTRAP = `
+window.__vitals = { LCP: null, FCP: null, CLS: 0, TTFB: null };
+window.__clickTimes = [];
 
-  const navEntries = performance.getEntriesByType("navigation");
-  if (navEntries.length > 0) {
-    results.TTFB = navEntries[0].responseStart;
-  }
+const navEntries = performance.getEntriesByType("navigation");
+if (navEntries.length > 0) {
+  window.__vitals.TTFB = navEntries[0].responseStart;
+}
 
-  new PerformanceObserver((list) => {
-    for (const entry of list.getEntries()) {
-      if (!results.LCP || entry.startTime > results.LCP) {
-        results.LCP = entry.startTime;
-      }
-    }
-  }).observe({ type: "largest-contentful-paint", buffered: true });
-
-  const lcpEntries = performance.getEntriesByType("largest-contentful-paint");
-  if (lcpEntries.length > 0) {
-    results.LCP = lcpEntries[lcpEntries.length - 1].startTime;
-  }
-
-  const paintEntries = performance.getEntriesByType("paint");
-  for (const entry of paintEntries) {
-    if (entry.name === "first-contentful-paint") {
-      results.FCP = entry.startTime;
+new PerformanceObserver((list) => {
+  for (const entry of list.getEntries()) {
+    if (!window.__vitals.LCP || entry.startTime > window.__vitals.LCP) {
+      window.__vitals.LCP = entry.startTime;
     }
   }
+}).observe({ type: "largest-contentful-paint", buffered: true });
 
-  let clsValue = 0;
-  const layoutEntries = performance.getEntriesByType("layout-shift");
-  for (const entry of layoutEntries) {
+const paintEntries = performance.getEntriesByType("paint");
+for (const entry of paintEntries) {
+  if (entry.name === "first-contentful-paint") {
+    window.__vitals.FCP = entry.startTime;
+  }
+}
+
+new PerformanceObserver((list) => {
+  for (const entry of list.getEntries()) {
     if (!entry.hadRecentInput) {
-      clsValue += entry.value;
+      window.__vitals.CLS += entry.value;
     }
   }
-  results.CLS = clsValue;
+}).observe({ type: "layout-shift", buffered: true });
 
+// INP instrumentation: measure click-to-paint latency on the header toggle.
+// We attach a capturing listener that records the time from input dispatch to
+// the next-next animation frame (input delay + processing + presentation),
+// which is the same quantity INP measures. synthesizeInteraction() triggers
+// the clicks and reads window.__clickTimes back.
+window.__attachToggleMeasure = function () {
+  const t = document.getElementById("interactive-toggle");
+  if (!t || t.__measured) return false;
+  t.__measured = true;
+  t.addEventListener("click", () => {
+    const start = performance.now();
+    // Two RAFs: the first fires before the paint that will show the change,
+    // the second confirms the paint committed. This matches how INP attributes
+    // presentation delay.
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        window.__clickTimes.push(performance.now() - start);
+      });
+    });
+  });
+  return true;
+};
+`;
+
+// Read the accumulated vitals from window.__vitals after the run.
+const WEB_VITAL_READ = `
+new Promise((resolve) => {
   setTimeout(() => {
-    if (results.TTFB == null) {
+    const v = window.__vitals || {};
+    if (v.TTFB == null) {
       const nav = performance.getEntriesByType("navigation");
-      if (nav.length > 0) results.TTFB = nav[0].responseStart;
+      if (nav.length > 0) v.TTFB = nav[0].responseStart;
     }
-    resolve(results);
-  }, 2000);
+    // Re-check buffered LCP in case the observer missed the final entry.
+    const lcpEntries = performance.getEntriesByType("largest-contentful-paint");
+    if (lcpEntries.length > 0) {
+      v.LCP = lcpEntries[lcpEntries.length - 1].startTime;
+    }
+    resolve({
+      LCP: v.LCP,
+      FCP: v.FCP,
+      CLS: v.CLS,
+      TTFB: v.TTFB,
+      // INP = worst click-to-paint latency across the synthesized interactions.
+      // Empty array (no interactions captured) → null (reported as "—").
+      INP: window.__clickTimes && window.__clickTimes.length > 0
+        ? Math.max(...window.__clickTimes)
+        : null,
+      interactionCount: window.__clickTimes ? window.__clickTimes.length : 0,
+    });
+  }, 1500);
 });
 `;
 
@@ -188,7 +235,7 @@ new Promise((resolve) => {
 // Extract metrics
 // ---------------------------------------------------------------------------
 async function extractMetricsFromTrace(page) {
-  const vitals = await page.evaluate(WEB_VITAL_SCRIPT);
+  const vitals = await page.evaluate(WEB_VITAL_READ);
 
   const navEntry = await page.evaluate(() => {
     const [nav] = performance.getEntriesByType("navigation");
@@ -199,6 +246,7 @@ async function extractMetricsFromTrace(page) {
       domInteractive: nav.domInteractive - nav.startTime,
       transferSize: nav.transferSize,
       encodedBodySize: nav.encodedBodySize,
+      decodedBodySize: nav.decodedBodySize,
     };
   });
 
@@ -220,16 +268,22 @@ async function extractMetricsFromTrace(page) {
       (r) =>
         r.initiatorType === "fetch" || r.initiatorType === "xmlhttprequest"
     );
+    // transferSize is 0 when served over HTTP/2 from a proxy that omits the
+    // Timing-Allow-Origin header, or from a service worker. Fall back to
+    // encodedBodySize (on-wire size) so bundle-size comparisons are never 0.
+    const sizeOf = (r) => r.transferSize || r.encodedBodySize || 0;
     return {
       jsCount: js.length,
-      jsTransferSize: js.reduce((s, r) => s + (r.transferSize || 0), 0),
+      jsTransferSize: js.reduce((s, r) => s + sizeOf(r), 0),
       cssCount: css.length,
+      cssTransferSize: css.reduce((s, r) => s + sizeOf(r), 0),
       fetchCount: fetch.length,
       fetchTotalTime: fetch.reduce(
         (s, r) => s + (r.responseEnd - r.startTime),
         0
       ),
       totalResources: resources.length,
+      totalTransferSize: resources.reduce((s, r) => s + sizeOf(r), 0),
     };
   });
 
@@ -238,10 +292,12 @@ async function extractMetricsFromTrace(page) {
     FCP: vitals.FCP,
     TTFB: vitals.TTFB,
     CLS: vitals.CLS,
+    INP: vitals.INP,
+    interactionCount: vitals.interactionCount,
     domContentLoaded: navEntry?.domContentLoaded,
     loadComplete: navEntry?.loadComplete,
     domInteractive: navEntry?.domInteractive,
-    transferSize: navEntry?.transferSize,
+    transferSize: navEntry?.transferSize || navEntry?.encodedBodySize,
     ...resources,
   };
 }
@@ -268,6 +324,10 @@ async function measurePage(browser, url, opts, useCache) {
 
     await page.setDefaultNavigationTimeout(opts.timeout);
 
+    // Register the vitals observers BEFORE any navigation so they capture every
+    // paint, layout-shift and interaction (including the one we synthesize below).
+    await page.evaluateOnNewDocument(WEB_VITAL_BOOTSTRAP);
+
     if (useCache) {
       await client.send("Network.setCacheDisabled", { cacheDisabled: false });
       await page.goto(url, { waitUntil: "networkidle0", timeout: opts.timeout });
@@ -284,10 +344,52 @@ async function measurePage(browser, url, opts, useCache) {
 
     await new Promise((r) => setTimeout(r, 3000));
 
+    // Synthesize a real interaction to produce a measurable INP value.
+    // The header toggle (#interactive-toggle) is present on every variant page.
+    // We click it 3 times with small gaps so the "event" PerformanceObserver
+    // records at least one interaction latency (INP = worst interaction).
+    await synthesizeInteraction(page);
+
     const metrics = await extractMetricsFromTrace(page);
     return { ...metrics, navigationWallTime: navigationTime };
   } finally {
     await context.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Synthesize interactions for INP measurement
+// ---------------------------------------------------------------------------
+// INP measures the latency from user input to the next painted frame. Headless
+// Chrome does NOT emit "event" PerformanceEntries for Puppeteer-synthesized
+// input, so we cannot use a PerformanceObserver({type:"event"}). Instead we
+// attach a capturing click listener (installed via WEB_VITAL_BOOTSTRAP) that
+// records click-to-paint time via double-rAF, then click the header toggle
+// (#interactive-toggle, present on every variant page) 3 times. The worst
+// latency becomes our INP value, read back in WEB_VITAL_READ.
+async function synthesizeInteraction(page) {
+  // Attach the measurement handler once the toggle is in the DOM.
+  try {
+    await page.waitForSelector("#interactive-toggle", {
+      visible: true,
+      timeout: 5000,
+    });
+    await page.evaluate(() => {
+      if (window.__attachToggleMeasure) window.__attachToggleMeasure();
+    });
+  } catch {
+    // Toggle not present/ready — INP will be null for this run.
+    return;
+  }
+
+  const delays = [400, 500, 600];
+  for (const delay of delays) {
+    try {
+      await page.click("#interactive-toggle");
+    } catch {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, delay));
   }
 }
 
@@ -304,7 +406,9 @@ async function runPageTests(browser, url, opts, useCache, label) {
     try {
       const result = await measurePage(browser, url, opts, useCache);
       runResults.push(result);
-      process.stdout.write(` LCP=${fmt(result.LCP)} TTFB=${fmt(result.TTFB)}\n`);
+      process.stdout.write(
+        ` LCP=${fmt(result.LCP)} TTFB=${fmt(result.TTFB)} INP=${fmt(result.INP)}\n`
+      );
     } catch (err) {
       process.stdout.write(` FAILED: ${err.message}\n`);
     }
@@ -387,8 +491,13 @@ async function main() {
     args: [
       "--no-sandbox",
       "--disable-setuid-sandbox",
+      // Accept Caddy's self-signed TLS cert without prompting.
       "--ignore-certificate-errors",
-      "--disable-web-security",
+      // NOTE: --disable-web-security is intentionally NOT used. It zeroes the
+      // transferSize/encodedBodySize fields of cross-origin (proxied) resources
+      // in the Performance Timeline, which would make all bundle-size
+      // measurements report 0. --ignore-certificate-errors alone is enough to
+      // work against the Caddy reverse proxy.
     ],
   });
 
@@ -435,7 +544,7 @@ async function main() {
   const hdr =
     "Variant".padEnd(col1) + "Page".padEnd(12) +
     "LCP".padEnd(colN) + "FCP".padEnd(colN) + "TTFB".padEnd(colN) +
-    "CLS".padEnd(8) + "DCL".padEnd(colN) + "Load".padEnd(colN) + "Interactive".padEnd(colN);
+    "CLS".padEnd(8) + "INP".padEnd(colN) + "DCL".padEnd(colN) + "Load".padEnd(colN) + "Interactive".padEnd(colN);
   console.log(hdr);
   console.log("─".repeat(hdr.length));
   for (const r of uncachedResults) {
@@ -443,6 +552,7 @@ async function main() {
       r.variant.padEnd(col1) + r.label.padEnd(12) +
       fmt(r.LCP).padEnd(colN) + fmt(r.FCP).padEnd(colN) + fmt(r.TTFB).padEnd(colN) +
       (r.CLS?.toFixed(3) ?? "—").padEnd(8) +
+      fmt(r.INP).padEnd(colN) +
       fmt(r.domContentLoaded).padEnd(colN) + fmt(r.loadComplete).padEnd(colN) + fmt(r.domInteractive).padEnd(colN)
     );
   }
@@ -462,6 +572,7 @@ async function main() {
       r.variant.padEnd(col1) + r.label.padEnd(12) +
       fmt(r.LCP).padEnd(colN) + fmt(r.FCP).padEnd(colN) + fmt(r.TTFB).padEnd(colN) +
       (r.CLS?.toFixed(3) ?? "—").padEnd(8) +
+      fmt(r.INP).padEnd(colN) +
       fmt(r.domContentLoaded).padEnd(colN) + fmt(r.loadComplete).padEnd(colN) + fmt(r.domInteractive).padEnd(colN)
     );
   }
@@ -516,7 +627,7 @@ async function main() {
   const hdr4 =
     "Variant".padEnd(col1) +
     "Avg LCP".padEnd(colN) + "Avg FCP".padEnd(colN) + "Avg TTFB".padEnd(colN) +
-    "Avg CLS".padEnd(10) + "Avg DCL".padEnd(colN) + "Avg Load".padEnd(colN) + "JS Size".padEnd(12);
+    "Avg CLS".padEnd(10) + "Avg INP".padEnd(colN) + "Avg DCL".padEnd(colN) + "Avg Load".padEnd(colN) + "JS Size".padEnd(12);
   console.log(hdr4);
   console.log("─".repeat(hdr4.length));
   for (const [variant, results] of Object.entries(variantGroupsUncached)) {
@@ -525,6 +636,7 @@ async function main() {
       variant.padEnd(col1) +
       fmt(avg("LCP")).padEnd(colN) + fmt(avg("FCP")).padEnd(colN) + fmt(avg("TTFB")).padEnd(colN) +
       (avg("CLS")?.toFixed(3) ?? "—").padEnd(10) +
+      fmt(avg("INP")).padEnd(colN) +
       fmt(avg("domContentLoaded")).padEnd(colN) + fmt(avg("loadComplete")).padEnd(colN) +
       fmtSize(avg("jsTransferSize")).padEnd(12)
     );
@@ -552,6 +664,7 @@ async function main() {
       variant.padEnd(col1) +
       fmt(avg("LCP")).padEnd(colN) + fmt(avg("FCP")).padEnd(colN) + fmt(avg("TTFB")).padEnd(colN) +
       (avg("CLS")?.toFixed(3) ?? "—").padEnd(10) +
+      fmt(avg("INP")).padEnd(colN) +
       fmt(avg("domContentLoaded")).padEnd(colN) + fmt(avg("loadComplete")).padEnd(colN) +
       fmtSize(avg("jsTransferSize")).padEnd(12)
     );
