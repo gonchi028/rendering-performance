@@ -136,8 +136,11 @@ src/
     statistics.ts                           # Datos de estadísticas (40 filas)
     messages.ts                             # Datos de mensajes (8 items)
 
+  lib/
+    isr-fetch.ts                            # Helper de fetch para ISR (fallback a datos locales en build time)
+
 scripts/
-  perf-test.mjs                             # Script de tests de rendimiento automatizado
+  perf-test.mjs                             # Script de tests de rendimiento automatizado (LCP, FCP, TTFB, CLS, INP)
 ```
 
 ---
@@ -169,11 +172,14 @@ scripts/
 
 ### 4. SSG-ISR — Incremental Static Regeneration
 
-- Similar a SSG pero con `export const revalidate = 60` (regenera cada 60 segundos)
-- Fetch con `next: { revalidate: 60 }` en lugar de `cache: "no-store"`
-- La primera request sirve la página estática (rápida)
+- Páginas prerenderizadas en build time (`○ Static, Revalidate 1m` en la salida de `next build`)
+- `export const revalidate = 60` (sin `force-dynamic`, que anularía el prerender)
+- Fetch con `next: { revalidate: 60 }` vía `src/lib/isr-fetch.ts`, que en build time (servidor no disponible) cae al módulo de datos local para que el prerender tenga éxito, y en runtime sirve data fresca desde la API
+- La primera request sirve la página estática prerenderizada (TTFB ~0-10ms)
 - En background, Next.js regenera la página si pasaron más de 60s desde la última generación
 - Balance entre velocidad de SSG y frescura de datos de SSR
+
+> **Nota sobre la validez del benchmark:** una versión anterior usaba `export const dynamic = "force-dynamic"` junto a `revalidate`, lo que hacía que las páginas ISR se marcaran como `ƒ Dynamic` (renderizadas bajo demanda, no prerenderizadas). Es decir, la variante "ISR" en realidad se comportaba como SSR con caché de fetch. El `force-dynamic` fue removido y las páginas ahora prerenderizan correctamente como `○ Static`.
 
 ### 5. RSC — React Server Components (sin streaming)
 
@@ -313,9 +319,12 @@ Para cada una de las 12 páginas (6 variantes × 2 páginas):
 | **FCP** | First Contentful Paint — cuando el primer contenido es visible |
 | **TTFB** | Time to First Byte — tiempo hasta recibir el primer byte del servidor |
 | **CLS** | Cumulative Layout Shift — estabilidad visual del layout |
+| **INP** | Interaction to Next Paint — peor latencia de interacción (click → paint). Se mide clickeando el toggle del header 3 veces y registrando la latencia click-to-paint vía doble `requestAnimationFrame` |
 | **DCL** | DOMContentLoaded — cuando el HTML fue parseado completamente |
 | **Load** | Load event — cuando todos los recursos terminaron de cargar |
 | **DOMInteractive** | Cuando el DOM está listo para interacción |
+
+> **Nota sobre INP:** Chrome headless no emite entradas `event` del PerformanceObserver para input sintetizado por Puppeteer (solo input de hardware real las genera). Por eso INP se mide como latencia click-to-paint: un listener en el toggle registra el tiempo desde el click hasta el siguiente frame pintado (doble RAF), lo que captura la misma cantidad que INP (input delay + procesamiento + presentación). El valor reportado es el peor de 3 interacciones por run.
 
 El script genera 7 tablas de resultados:
 
@@ -327,7 +336,9 @@ El script genera 7 tablas de resultados:
 6. **LCP Breakdown** — desglose TTFB vs Render Delay
 7. **Resource Breakdown** — archivos JS, CSS, fetches y tamaños
 
-Los resultados crudos se exportan a `perf-results.json` (contiene `uncached` y `cached` como arrays separados).
+> **Nota sobre tamaños de recursos:** el flag `--disable-web-security` zeroa los campos `transferSize`/`encodedBodySize` de recursos cross-origin (los que pasan por el proxy de Caddy) en el Performance Timeline, haciendo que todos los tamaños reporten 0. Por eso se omitió ese flag y se usa `--ignore-certificate-errors` por sí solo, que es suficiente para el proxy con certificado self-signed. Los tamaños ahora se reportan correctamente (con fallback a `encodedBodySize` cuando `transferSize` es 0).
+
+Los resultados crudos se exportan a `perf-results.json` (contiene `uncached` y `cached` como arrays separados, e incluye `INP`, `interactionCount`, `cssTransferSize` y `totalTransferSize` además de las métricas anteriores).
 
 ---
 
@@ -347,78 +358,80 @@ Todos los endpoints simulan latencia con `setTimeout`:
 
 Los siguientes resultados fueron obtenidos con **CPU 6x slowdown**, **Slow 4G**, **HTTP/2 via Caddy**, **Next.js 16.2.6**, **React 19.2.4**, mediana de 3 runs, Puppeteer headless.
 
-El script ejecuta automáticamente cada página en dos modos: **primera visita** (cache deshabilitado) y **visitante recurrente** (cache habilitado, warmup navigation previa).
+El script ejecuta automáticamente cada página en dos modos: **primera visita** (cache deshabilitado) y **visitante recurrente** (cache habilitado, warmup navigation previa). Además de LCP/FCP/TTFB/CLS, se mide **INP** (latencia click→paint del toggle del header, peor de 3 interacciones por run).
 
 ### Primera Visita (sin cache)
 
-| Variante | Avg LCP | Avg TTFB | TTFB % | Render % | Avg DCL | Avg Load |
-|---|---|---|---|---|---|---|
-| CSR | 0.83s | 0.04s | 5% | 95% | 0.69s | 1.59s |
-| SSR | 1.52s | 0.90s | 59% | 41% | 1.43s | 2.29s |
-| **SSG** | **0.62s** | **0.04s** | **7%** | **93%** | **0.48s** | 1.69s |
-| SSG-ISR | 0.62s | 0.04s | 7% | 93% | 0.47s | 1.68s |
-| RSC | 1.52s | 0.90s | 59% | 41% | 1.43s | 2.29s |
-| **RSC+Stream** | **0.66s** | **0.04s** | **6%** | **94%** | 0.96s | 1.67s |
+| Variante | Avg LCP | Avg TTFB | TTFB % | Render % | Avg INP | Avg DCL | Avg Load |
+|---|---|---|---|---|---|---|---|
+| CSR | 0.82s | 0.02s | 3% | 97% | 0.03s | 0.68s | 1.54s |
+| SSR | 1.50s | 0.88s | 59% | 41% | 0.03s | 1.41s | 2.24s |
+| **SSG** | **0.81s** | **0.02s** | **3%** | **97%** | 0.03s | **0.67s** | 1.53s |
+| SSG-ISR | 0.82s | 0.02s | 3% | 97% | 0.02s | 0.67s | 1.53s |
+| RSC | 1.51s | 0.88s | 58% | 42% | 0.03s | 1.41s | 2.24s |
+| **RSC+Stream** | **0.86s** | **0.03s** | **3%** | **97%** | 0.02s | 1.07s | 1.57s |
 
 ### Visitante Recurrente (con cache)
 
-| Variante | Avg LCP | Avg TTFB | Avg DCL | Avg Load |
-|---|---|---|---|---|
-| CSR | 0.26s | 0.00s | 0.18s | 0.25s |
-| SSR | 0.98s | 0.86s | 0.99s | 0.99s |
-| **SSG** | **0.28s** | **0.00s** | **0.24s** | **0.27s** |
-| SSG-ISR | 0.28s | 0.01s | 0.27s | 0.28s |
-| RSC | 0.98s | 0.86s | 0.99s | 0.99s |
-| **RSC+Stream** | **0.24s** | **0.00s** | 0.90s | 0.90s |
+| Variante | Avg LCP | Avg TTFB | Avg INP | Avg DCL | Avg Load |
+|---|---|---|---|---|---|
+| CSR | 0.26s | 0.00s | 0.03s | 0.19s | 0.26s |
+| SSR | 0.98s | 0.86s | 0.02s | 0.99s | 0.99s |
+| **SSG** | 0.30s | 0.00s | 0.02s | 0.25s | 0.29s |
+| SSG-ISR | 0.29s | 0.00s | 0.03s | 0.25s | 0.29s |
+| RSC | 0.98s | 0.86s | 0.02s | 0.99s | 0.99s |
+| **RSC+Stream** | **0.24s** | **0.01s** | 0.03s | 0.90s | 0.90s |
 
 ### Impacto del Cache (Δ% primera visita → recurrente)
 
 | Variante | Δ LCP | Δ TTFB | Interpretación |
 |---|---|---|---|
-| CSR | **-68%** | -94% | JS/CSS en cache elimina la mayor parte del render delay |
-| SSR | -40% | -5% | Cache ayuda con assets pero servidor debe fetchear data cada vez |
-| SSG | -52% | -94% | Assets estáticos en cache, HTML ya es rápido |
-| SSG-ISR | -53% | -81% | Similar a SSG — ISR cache del servidor + browser cache |
-| RSC | -39% | -5% | Idéntico a SSR — servidor fetchea data en cada request |
-| RSC+Stream | **-64%** | -89% | JS en cache + shell inmediato = mejor LCP con cache |
+| CSR | **-68%** | -90% | JS/CSS en cache elimina la mayor parte del render delay |
+| SSR | -34% | -2% | Cache ayuda con assets pero servidor debe fetchear data cada vez |
+| SSG | -64% | -90% | Assets estáticos en cache, HTML ya es rápido |
+| SSG-ISR | -64% | -88% | Similar a SSG — ISR cache del servidor + browser cache |
+| RSC | -35% | -2% | Idéntico a SSR — servidor fetchea data en cada request |
+| RSC+Stream | **-72%** | -79% | JS en cache + shell inmediato = mejor LCP con cache |
 
 ### Desglose LCP: TTFB vs Render Delay (primera visita)
 
 | Variante | Dashboard LCP | Dashboard TTFB | Inbox LCP | Inbox TTFB |
 |---|---|---|---|---|
-| CSR | 0.82s (TTFB 5%) | 0.04s | 0.84s (TTFB 5%) | 0.04s |
-| SSR | 1.39s (TTFB 54%) | 0.75s | 1.66s (TTFB 63%) | 1.04s |
-| SSG | 0.63s (TTFB 7%) | 0.04s | 0.61s (TTFB 6%) | 0.04s |
-| SSG-ISR | 0.62s (TTFB 8%) | 0.05s | 0.63s (TTFB 7%) | 0.04s |
-| RSC | 1.38s (TTFB 54%) | 0.75s | 1.65s (TTFB 63%) | 1.04s |
-| RSC+Stream | 0.66s (TTFB 6%) | 0.04s | 0.66s (TTFB 6%) | 0.04s |
+| CSR | 0.80s (TTFB 3%) | 0.02s | 0.83s (TTFB 3%) | 0.02s |
+| SSR | 1.36s (TTFB 54%) | 0.73s | 1.64s (TTFB 63%) | 1.03s |
+| SSG | 0.80s (TTFB 3%) | 0.02s | 0.82s (TTFB 3%) | 0.02s |
+| SSG-ISR | 0.80s (TTFB 3%) | 0.02s | 0.83s (TTFB 3%) | 0.02s |
+| RSC | 1.36s (TTFB 54%) | 0.73s | 1.65s (TTFB 62%) | 1.03s |
+| RSC+Stream | 0.85s (TTFB 3%) | 0.03s | 0.86s (TTFB 3%) | 0.03s |
 
 ### Recursos por Variante (primera visita)
 
-| Variante | JS Files | CSS Files | Fetches | HTML Size | Total Recursos |
-|---|---|---|---|---|---|
-| CSR | 11 | 4 | 18 | 3.5KB | 33 |
-| SSR | 8 | 4 | 7 | 16.0KB | 19 |
-| SSG | 10 | 4 | 16 | 10.1KB | 30 |
-| SSG-ISR | 8 | 4 | 7 | 17.5KB | 19 |
-| RSC | 8 | 4 | 7 | 17.7KB | 19 |
-| RSC+Stream | 8 | 4 | 7 | 19.7KB | 19 |
+| Variante | JS Files | JS Size | CSS Files | Fetches | HTML Size | Total Recursos |
+|---|---|---|---|---|---|---|
+| CSR | 11 | 161KB | 4 | 18 | 3.5KB | 33 |
+| SSR | 8 | 154KB | 4 | 7 | 11.4KB | 20 |
+| SSG | 10 | 158KB | 4 | 16 | 8.2KB | 30 |
+| SSG-ISR | 10 | 158KB | 4 | 16 | 8.1KB | 30 |
+| RSC | 8 | 153KB | 4 | 7 | 13.1KB | 20 |
+| RSC+Stream | 8 | 153KB | 4 | 7 | 15.2KB | 20 |
 
 ### Interpretación
 
-- **SSG**: LCP más bajo en primera visita (0.62s). No hay fetch, no hay delay del servidor — HTML estático servido directamente. Ideal para contenido que no cambia frecuentemente.
-- **RSC+Stream**: Segundo mejor LCP (0.66s) con TTFB bajo (0.04s). El shell HTML se envía inmediatamente con skeleton loaders, y el contenido real llega progresivamente via streaming. Con cache, obtiene el mejor LCP absoluto (0.24s).
-- **CSR**: TTFB rápido (shell vacío) pero render delay alto (95%). El browser debe descargar JS, ejecutarlo, y hacer fetch de la API. Sin embargo, con cache el LCP baja 68% (0.83s → 0.26s).
-- **SSR/RSC**: TTFB alto (~0.75-1.04s) porque el servidor espera la data antes de enviar HTML. Sin streaming, ambos son idénticos en rendimiento. El cache apenas reduce el TTFB (5%) porque el servidor debe procesar cada request.
-- **SSG-ISR**: Comportamiento prácticamente idéntico a SSG. Con `revalidate = 60s`, la primera request genera la página y las subsecuentes se sirven desde el cache del servidor (ISR cache). El test mide la versión cacheada del servidor, no un render fresco.
+- **SSG**: LCP más bajo en primera visita (0.81s). No hay fetch, no hay delay del servidor — HTML estático servido directamente. Ideal para contenido que no cambia frecuentemente.
+- **RSC+Stream**: Segundo mejor LCP (0.86s) con TTFB bajo (0.03s). El shell HTML se envía inmediatamente con skeleton loaders, y el contenido real llega progresivamente via streaming. Con cache, obtiene el mejor LCP absoluto (0.24s).
+- **CSR**: TTFB rápido (shell vacío) pero render delay alto (97%). El browser debe descargar JS, ejecutarlo, y hacer fetch de la API. Sin embargo, con cache el LCP baja 68% (0.82s → 0.26s).
+- **SSR/RSC**: TTFB alto (~0.73-1.03s) porque el servidor espera la data antes de enviar HTML. Sin streaming, ambos son idénticos en rendimiento. El cache apenas reduce el TTFB (2%) porque el servidor debe procesar cada request.
+- **SSG-ISR**: Comportamiento prácticamente idéntico a SSG (prerenderizado en build time, TTFB ~0.02s). Con `revalidate = 60s`, la página se regenera en background si pasaron más de 60s. Las páginas se sirven como archivos estáticos prerenderizados (`○ Static, Revalidate 1m` en `next build`), no como renders bajo demanda.
+- **INP**: Todas las variantes presentan INP entre 0.02s y 0.03s, muy por debajo del umbral "bueno" de 200ms de Core Web Vitals. No se observan diferencias significativas entre estrategias porque la interactividad medida (toggle del header) es trivial y se hidrata rápido en todos los casos. Para detectar diferencias reales en INP sería necesario un escenario con hidratación pesada o interacciones más complejas.
+- **Bundle size**: CSR envía el bundle más grande (161KB de JS), mientras que RSC/RSC+Stream envían ~153KB (-5%). La diferencia es modesta porque la mayoría de los componentes son compartidos y solo el código server-only se elimina del cliente.
 
 ### Comparación con el artículo original (Next.js 15, React 18)
 
 | Variante | Artículo LCP (1st visit) | Este proyecto LCP (1st visit) | Diferencia |
 |---|---|---|---|
-| CSR | 4.1s | 0.83s | **-80%** |
-| SSR (server data) | 1.78s | 1.52s | **-15%** |
-| RSC+Stream | 1.28s | 0.66s | **-48%** |
+| CSR | 4.1s | 0.82s | **-80%** |
+| SSR (server data) | 1.78s | 1.50s | **-16%** |
+| RSC+Stream | 1.28s | 0.86s | **-33%** |
 
 La mejora se debe a [Next.js 16.2](https://nextjs.org/blog/next-16-2) (Turbopack, optimizaciones de rendimiento) + React 19 (mejor bundling, hydration más rápida). Los **patrones arquitectónicos relativos se mantienen idénticos**: SSG más rápido, RSC+Stream mejor rendimiento percibido para contenido dinámico, SSR/RSC sin streaming penalizados por TTFB alto.
 
